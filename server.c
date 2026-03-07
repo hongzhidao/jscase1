@@ -13,6 +13,9 @@
 #include "quickjs.h"
 #include "stream.h"
 #include "event.h"
+#include "http.h"
+
+#include <ctype.h>
 
 #define READ_BUF_SIZE 4096
 
@@ -34,15 +37,28 @@ typedef struct Connection {
     int fd;
     JSRuntime *rt;
     JSContext *ctx;
-    JSValue req_stream;
-    StreamData *req_data;
+
+    /* HTTP header accumulation */
+    char *header_buf;
+    int header_buf_len;
+    int header_buf_cap;
+    int headers_done;
+    int content_length;     /* -1 if unknown */
+    int body_received;
+
+    /* Request body stream (created after headers parsed) */
+    JSValue req_body_stream;
+    StreamData *req_body_data;
+
+    /* Handler state */
     JSValue handle_promise;
     JSValue resp_reader;
-    JSValue read_promise;       /* pending reader.read() promise */
+    JSValue read_promise;
     char *write_buf;
     size_t write_len, write_cap;
     int request_done;
     int response_started;
+    int resp_headers_sent;
     int response_done;
 } Connection;
 
@@ -54,13 +70,14 @@ static void conn_free(Connection *c)
         event_del(c->fd);
         close(c->fd);
     }
-    JS_FreeValue(c->ctx, c->req_stream);
+    JS_FreeValue(c->ctx, c->req_body_stream);
     JS_FreeValue(c->ctx, c->handle_promise);
     JS_FreeValue(c->ctx, c->resp_reader);
     JS_FreeValue(c->ctx, c->read_promise);
     JS_FreeContext(c->ctx);
     JS_FreeRuntime(c->rt);
     free(c->write_buf);
+    free(c->header_buf);
     free(c);
 }
 
@@ -107,7 +124,6 @@ static void dump_exception(JSContext *ctx)
         fprintf(stderr, "JS exception: %s\n", str);
         JS_FreeCString(ctx, str);
     }
-    /* Check for stack property */
     JSValue stack = JS_GetPropertyStr(ctx, exc, "stack");
     if (!JS_IsUndefined(stack)) {
         const char *stack_str = JS_ToCString(ctx, stack);
@@ -128,8 +144,7 @@ static void run_jobs(JSContext *ctx)
         ;
 }
 
-/* C callbacks for promise.then() — no JS code involved */
-/* func_data[0] = holder object, magic: 1 = resolve, 2 = reject */
+/* C callbacks for promise.then() */
 static JSValue promise_then_cb(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv,
                                int magic, JSValue *func_data)
@@ -142,8 +157,6 @@ static JSValue promise_then_cb(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
-/* Check if a promise is fulfilled/rejected and extract its result */
-/* Returns: 0 = pending, 1 = fulfilled, 2 = rejected */
 static int promise_state(JSContext *ctx, JSValue promise, JSValue *result)
 {
     JSValue then_fn = JS_GetPropertyStr(ctx, promise, "then");
@@ -153,12 +166,11 @@ static int promise_state(JSContext *ctx, JSValue promise, JSValue *result)
         return 1;
     }
 
-    /* holder is a plain object used only as C-side storage, never exposed to handler */
     JSValue holder = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, holder, "s", JS_NewInt32(ctx, 0));
 
-    JSValue resolve_fn = JS_NewCFunctionData(ctx, promise_then_cb, 0, 1 /* magic=resolve */, 1, &holder);
-    JSValue reject_fn  = JS_NewCFunctionData(ctx, promise_then_cb, 0, 2 /* magic=reject  */, 1, &holder);
+    JSValue resolve_fn = JS_NewCFunctionData(ctx, promise_then_cb, 0, 1, 1, &holder);
+    JSValue reject_fn  = JS_NewCFunctionData(ctx, promise_then_cb, 0, 2, 1, &holder);
 
     JSValue args[2] = { resolve_fn, reject_fn };
     JSValue then_result = JS_Call(ctx, then_fn, promise, 2, args);
@@ -185,6 +197,43 @@ static int promise_state(JSContext *ctx, JSValue promise, JSValue *result)
 static void on_conn(EventWatch *w, uint32_t events);
 static void pump_response(Connection *c);
 
+static void send_resp_headers(Connection *c, int status, JSValue headers)
+{
+    char line[256];
+    int n = snprintf(line, sizeof(line), "HTTP/1.1 %d %s\r\n",
+                     status, http_reason(status));
+    write_buf_append(c, line, n);
+
+    /* Enumerate headers object properties */
+    JSContext *ctx = c->ctx;
+    JSPropertyEnum *ptab;
+    uint32_t plen;
+    if (JS_GetOwnPropertyNames(ctx, &ptab, &plen, headers,
+                                JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+        for (uint32_t i = 0; i < plen; i++) {
+            JSValue key = JS_AtomToString(ctx, ptab[i].atom);
+            JSValue val = JS_GetProperty(ctx, headers, ptab[i].atom);
+            const char *ks = JS_ToCString(ctx, key);
+            const char *vs = JS_ToCString(ctx, val);
+            if (ks && vs) {
+                write_buf_append(c, ks, strlen(ks));
+                write_buf_append(c, ": ", 2);
+                write_buf_append(c, vs, strlen(vs));
+                write_buf_append(c, "\r\n", 2);
+            }
+            if (ks) JS_FreeCString(ctx, ks);
+            if (vs) JS_FreeCString(ctx, vs);
+            JS_FreeValue(ctx, key);
+            JS_FreeValue(ctx, val);
+            JS_FreeAtom(ctx, ptab[i].atom);
+        }
+        js_free(ctx, ptab);
+    }
+
+    write_buf_append(c, "\r\n", 2);
+    c->resp_headers_sent = 1;
+}
+
 static void pump_connection(Connection *c)
 {
     JSContext *ctx = c->ctx;
@@ -197,10 +246,27 @@ static void pump_connection(Connection *c)
         JSValue result;
         int st = promise_state(ctx, c->handle_promise, &result);
         if (st == 1) {
-            /* Got the response stream, get a reader */
-            JSValue getReader = JS_GetPropertyStr(ctx, result, "getReader");
-            c->resp_reader = JS_Call(ctx, getReader, result, 0, NULL);
+            /* Got the Response object — extract status, headers, body */
+            int status;
+            JSValue headers, body;
+            if (response_get(ctx, result, &status, &headers, &body) < 0) {
+                fprintf(stderr, "handle() did not return a Response\n");
+                JS_FreeValue(ctx, result);
+                c->response_done = 1;
+                return;
+            }
+
+            /* Send HTTP response headers */
+            send_resp_headers(c, status, headers);
+            JS_FreeValue(ctx, headers);
+            flush_write_buf(c);
+
+            /* Get a reader from the body stream */
+            JSValue getReader = JS_GetPropertyStr(ctx, body, "getReader");
+            c->resp_reader = JS_Call(ctx, getReader, body, 0, NULL);
             JS_FreeValue(ctx, getReader);
+            JS_FreeValue(ctx, body);
+
             if (JS_IsException(c->resp_reader)) {
                 dump_exception(ctx);
                 c->resp_reader = JS_UNDEFINED;
@@ -232,11 +298,10 @@ static void pump_response(Connection *c)
     JSContext *ctx = c->ctx;
 
     for (;;) {
-        /* If we have a pending read promise, check it */
         if (!JS_IsUndefined(c->read_promise)) {
             JSValue result;
             int st = promise_state(ctx, c->read_promise, &result);
-            if (st == 0) return; /* still pending */
+            if (st == 0) return;
 
             JS_FreeValue(ctx, c->read_promise);
             c->read_promise = JS_UNDEFINED;
@@ -248,7 +313,6 @@ static void pump_response(Connection *c)
                 return;
             }
 
-            /* st == 1: got {value, done} */
             JSValue done_val = JS_GetPropertyStr(ctx, result, "done");
             int done = JS_ToBool(ctx, done_val);
             JS_FreeValue(ctx, done_val);
@@ -272,7 +336,6 @@ static void pump_response(Connection *c)
             JS_FreeValue(ctx, result);
         }
 
-        /* Issue next read */
         JSValue read_fn = JS_GetPropertyStr(ctx, c->resp_reader, "read");
         JSValue read_ret = JS_Call(ctx, read_fn, c->resp_reader, 0, NULL);
         JS_FreeValue(ctx, read_fn);
@@ -284,31 +347,40 @@ static void pump_response(Connection *c)
         }
 
         run_jobs(ctx);
-
-        /* Check if read returned an immediately resolved promise */
         c->read_promise = read_ret;
     }
 }
 
+static void header_buf_append(Connection *c, const char *data, int len)
+{
+    if (c->header_buf_len + len > c->header_buf_cap) {
+        int new_cap = c->header_buf_cap ? c->header_buf_cap * 2 : 4096;
+        while (new_cap < c->header_buf_len + len) new_cap *= 2;
+        c->header_buf = realloc(c->header_buf, new_cap);
+        c->header_buf_cap = new_cap;
+    }
+    memcpy(c->header_buf + c->header_buf_len, data, len);
+    c->header_buf_len += len;
+}
+
+/* Create connection with JS environment but don't call handle() yet */
 static Connection *create_connection(int fd)
 {
     Connection *c = calloc(1, sizeof(Connection));
     c->watch.callback = on_conn;
     c->fd = fd;
-    c->write_buf = NULL;
-    c->write_len = 0;
-    c->write_cap = 0;
-    c->request_done = 0;
-    c->response_started = 0;
-    c->response_done = 0;
+    c->content_length = -1;
     c->read_promise = JS_UNDEFINED;
+    c->req_body_stream = JS_UNDEFINED;
+    c->handle_promise = JS_UNDEFINED;
+    c->resp_reader = JS_UNDEFINED;
 
     /* Create isolated JS environment */
     c->rt = JS_NewRuntime();
     c->ctx = JS_NewContext(c->rt);
 
-    /* Register stream classes */
     stream_init(c->ctx);
+    response_init(c->ctx);
 
     /* Evaluate handler source */
     JSValue eval_ret = JS_Eval(c->ctx, handler_source, strlen(handler_source),
@@ -316,47 +388,83 @@ static Connection *create_connection(int fd)
     if (JS_IsException(eval_ret)) {
         dump_exception(c->ctx);
         JS_FreeValue(c->ctx, eval_ret);
-        c->handle_promise = JS_UNDEFINED;
-        c->req_stream = JS_UNDEFINED;
-        c->resp_reader = JS_UNDEFINED;
         c->response_done = 1;
         return c;
     }
     JS_FreeValue(c->ctx, eval_ret);
 
-    /* Create request stream (C-controlled) */
-    c->req_stream = stream_new_c_controlled(c->ctx, &c->req_data);
+    return c;
+}
 
-    /* Call handle(req) */
-    JSValue global = JS_GetGlobalObject(c->ctx);
-    JSValue handle_fn = JS_GetPropertyStr(c->ctx, global, "handle");
-    JS_FreeValue(c->ctx, global);
+/* Called once headers are fully parsed — build request object and call handle() */
+static void start_request(Connection *c, HttpRequest *req)
+{
+    JSContext *ctx = c->ctx;
+
+    c->headers_done = 1;
+    c->content_length = req->content_length;
+    c->body_received = 0;
+
+    /* Create body ReadableStream */
+    c->req_body_stream = stream_new_c_controlled(ctx, &c->req_body_data);
+
+    /* Build request plain object */
+    JSValue request = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, request, "method",
+                      JS_NewStringLen(ctx, req->method, req->method_len));
+    JS_SetPropertyStr(ctx, request, "url",
+                      JS_NewStringLen(ctx, req->url, req->url_len));
+
+    /* Headers as plain object with lowercase keys */
+    JSValue hdrs = JS_NewObject(ctx);
+    for (int i = 0; i < req->header_count; i++) {
+        /* Lowercase the header name */
+        char name_buf[256];
+        int nlen = req->headers[i].name_len;
+        if (nlen >= (int)sizeof(name_buf)) nlen = (int)sizeof(name_buf) - 1;
+        for (int j = 0; j < nlen; j++)
+            name_buf[j] = (char)tolower((unsigned char)req->headers[i].name[j]);
+        name_buf[nlen] = '\0';
+
+        JS_SetPropertyStr(ctx, hdrs, name_buf,
+                          JS_NewStringLen(ctx, req->headers[i].value,
+                                          req->headers[i].value_len));
+    }
+    JS_SetPropertyStr(ctx, request, "headers", hdrs);
+    JS_SetPropertyStr(ctx, request, "body",
+                      JS_DupValue(ctx, c->req_body_stream));
+
+    /* If no body expected (Content-Length 0 or absent), close body stream */
+    if (c->content_length <= 0) {
+        stream_c_close(ctx, c->req_body_data);
+        c->request_done = 1;
+    }
+
+    /* Call handle(request) */
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue handle_fn = JS_GetPropertyStr(ctx, global, "handle");
+    JS_FreeValue(ctx, global);
 
     if (JS_IsUndefined(handle_fn)) {
         fprintf(stderr, "handler has no handle() function\n");
-        JS_FreeValue(c->ctx, handle_fn);
-        c->handle_promise = JS_UNDEFINED;
-        c->resp_reader = JS_UNDEFINED;
+        JS_FreeValue(ctx, handle_fn);
+        JS_FreeValue(ctx, request);
         c->response_done = 1;
-        return c;
+        return;
     }
 
-    c->handle_promise = JS_Call(c->ctx, handle_fn, JS_UNDEFINED, 1, &c->req_stream);
-    JS_FreeValue(c->ctx, handle_fn);
+    c->handle_promise = JS_Call(ctx, handle_fn, JS_UNDEFINED, 1, &request);
+    JS_FreeValue(ctx, handle_fn);
+    JS_FreeValue(ctx, request);
 
     if (JS_IsException(c->handle_promise)) {
-        dump_exception(c->ctx);
+        dump_exception(ctx);
         c->handle_promise = JS_UNDEFINED;
-        c->resp_reader = JS_UNDEFINED;
         c->response_done = 1;
-        return c;
+        return;
     }
 
-    c->resp_reader = JS_UNDEFINED;
-
-    run_jobs(c->ctx);
-
-    return c;
+    run_jobs(ctx);
 }
 
 static char *read_file(const char *path)
@@ -403,23 +511,64 @@ static void on_conn(EventWatch *w, uint32_t events)
         char buf[READ_BUF_SIZE];
         ssize_t n = read(c->fd, buf, sizeof(buf));
 
-        if (n > 0 && !c->request_done) {
-            JSValue chunk = JS_NewStringLen(c->ctx, buf, n);
-            stream_c_enqueue(c->ctx, c->req_data, chunk);
-            JS_FreeValue(c->ctx, chunk);
-            run_jobs(c->ctx);
+        if (n > 0) {
+            if (!c->headers_done) {
+                /* Phase 1: accumulate header bytes */
+                header_buf_append(c, buf, (int)n);
+
+                HttpRequest req;
+                int rc = http_parse_headers(c->header_buf, c->header_buf_len, &req);
+                if (rc == 0) {
+                    /* Headers complete — start the request */
+                    int leftover = c->header_buf_len - req.header_end;
+                    start_request(c, &req);
+
+                    /* Feed leftover bytes (body data after headers) into body stream */
+                    if (leftover > 0 && !c->request_done) {
+                        JSValue chunk = JS_NewStringLen(c->ctx,
+                            c->header_buf + req.header_end, leftover);
+                        stream_c_enqueue(c->ctx, c->req_body_data, chunk);
+                        JS_FreeValue(c->ctx, chunk);
+                        c->body_received += leftover;
+                        run_jobs(c->ctx);
+
+                        /* Check if body is complete */
+                        if (c->content_length >= 0 &&
+                            c->body_received >= c->content_length) {
+                            stream_c_close(c->ctx, c->req_body_data);
+                            c->request_done = 1;
+                            run_jobs(c->ctx);
+                        }
+                    }
+                }
+                /* rc == -1: need more data, keep accumulating */
+            } else if (!c->request_done) {
+                /* Phase 2: feed body data */
+                JSValue chunk = JS_NewStringLen(c->ctx, buf, n);
+                stream_c_enqueue(c->ctx, c->req_body_data, chunk);
+                JS_FreeValue(c->ctx, chunk);
+                c->body_received += (int)n;
+                run_jobs(c->ctx);
+
+                if (c->content_length >= 0 &&
+                    c->body_received >= c->content_length) {
+                    stream_c_close(c->ctx, c->req_body_data);
+                    c->request_done = 1;
+                    run_jobs(c->ctx);
+                }
+            }
         } else if (n == 0) {
-            /* EOF */
-            if (!c->request_done) {
+            /* EOF — close body stream if still open */
+            if (!c->request_done && c->headers_done) {
                 c->request_done = 1;
-                stream_c_close(c->ctx, c->req_data);
+                stream_c_close(c->ctx, c->req_body_data);
                 run_jobs(c->ctx);
             }
         }
-        /* n < 0 with EAGAIN is normal for non-blocking */
     }
 
-    pump_connection(c);
+    if (c->headers_done)
+        pump_connection(c);
     if (c->response_done) {
         flush_write_buf(c);
         conn_free(c);
