@@ -12,8 +12,8 @@
 
 #include "quickjs.h"
 #include "stream.h"
+#include "event.h"
 
-#define MAX_EVENTS 64
 #define READ_BUF_SIZE 4096
 
 static volatile sig_atomic_t running = 1;
@@ -24,7 +24,13 @@ static void sigterm_handler(int sig)
     running = 0;
 }
 
+typedef struct Listener {
+    EventWatch watch;
+    int fd;
+} Listener;
+
 typedef struct Connection {
+    EventWatch watch;
     int fd;
     JSRuntime *rt;
     JSContext *ctx;
@@ -40,13 +46,12 @@ typedef struct Connection {
     int response_done;
 } Connection;
 
-static int epoll_fd;
 static char *handler_source = NULL;
 
 static void conn_free(Connection *c)
 {
     if (c->fd >= 0) {
-        epoll_ctl(epoll_fd, EPOLL_CTL_DEL, c->fd, NULL);
+        event_del(c->fd);
         close(c->fd);
     }
     JS_FreeValue(c->ctx, c->req_stream);
@@ -177,6 +182,7 @@ static int promise_state(JSContext *ctx, JSValue promise, JSValue *result)
     return state;
 }
 
+static void on_conn(EventWatch *w, uint32_t events);
 static void pump_response(Connection *c);
 
 static void pump_connection(Connection *c)
@@ -287,6 +293,7 @@ static void pump_response(Connection *c)
 static Connection *create_connection(int fd)
 {
     Connection *c = calloc(1, sizeof(Connection));
+    c->watch.callback = on_conn;
     c->fd = fd;
     c->write_buf = NULL;
     c->write_len = 0;
@@ -374,6 +381,51 @@ static char *read_file(const char *path)
     return buf;
 }
 
+static void on_listen(EventWatch *w, uint32_t events)
+{
+    (void)events;
+    Listener *l = (Listener *)w;
+    for (;;) {
+        int fd = accept(l->fd, NULL, NULL);
+        if (fd < 0) break;
+        set_nonblocking(fd);
+
+        Connection *c = create_connection(fd);
+        event_add(fd, EPOLLIN, &c->watch);
+    }
+}
+
+static void on_conn(EventWatch *w, uint32_t events)
+{
+    Connection *c = (Connection *)w;
+
+    if (events & EPOLLIN) {
+        char buf[READ_BUF_SIZE];
+        ssize_t n = read(c->fd, buf, sizeof(buf));
+
+        if (n > 0 && !c->request_done) {
+            JSValue chunk = JS_NewStringLen(c->ctx, buf, n);
+            stream_c_enqueue(c->ctx, c->req_data, chunk);
+            JS_FreeValue(c->ctx, chunk);
+            run_jobs(c->ctx);
+        } else if (n == 0) {
+            /* EOF */
+            if (!c->request_done) {
+                c->request_done = 1;
+                stream_c_close(c->ctx, c->req_data);
+                run_jobs(c->ctx);
+            }
+        }
+        /* n < 0 with EAGAIN is normal for non-blocking */
+    }
+
+    pump_connection(c);
+    if (c->response_done) {
+        flush_write_buf(c);
+        conn_free(c);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3) {
@@ -409,71 +461,20 @@ int main(int argc, char **argv)
 
     set_nonblocking(listen_fd);
 
-    epoll_fd = epoll_create1(0);
-    if (epoll_fd < 0) { perror("epoll_create1"); return 1; }
+    event_init();
 
-    struct epoll_event ev;
-    ev.events = EPOLLIN;
-    ev.data.ptr = NULL; /* NULL = listen socket */
-    epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listen_fd, &ev);
+    Listener listener = {
+        .watch = { .callback = on_listen },
+        .fd = listen_fd,
+    };
+    event_add(listen_fd, EPOLLIN, &listener.watch);
 
     fprintf(stderr, "listening on port %d\n", port);
 
-    struct epoll_event events[MAX_EVENTS];
-
-    while (running) {
-        int nfds = epoll_wait(epoll_fd, events, MAX_EVENTS, 50);
-        if (nfds < 0 && errno == EINTR) continue;
-
-        for (int i = 0; i < nfds; i++) {
-            if (events[i].data.ptr == NULL) {
-                /* Accept new connections */
-                for (;;) {
-                    int fd = accept(listen_fd, NULL, NULL);
-                    if (fd < 0) break;
-                    set_nonblocking(fd);
-
-                    Connection *c = create_connection(fd);
-
-                    struct epoll_event cev;
-                    cev.events = EPOLLIN;
-                    cev.data.ptr = c;
-                    epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &cev);
-                }
-            } else {
-                Connection *c = events[i].data.ptr;
-
-                if (events[i].events & EPOLLIN) {
-                    char buf[READ_BUF_SIZE];
-                    ssize_t n = read(c->fd, buf, sizeof(buf));
-
-                    if (n > 0 && !c->request_done) {
-                        JSValue chunk = JS_NewStringLen(c->ctx, buf, n);
-                        stream_c_enqueue(c->ctx, c->req_data, chunk);
-                        JS_FreeValue(c->ctx, chunk);
-                        run_jobs(c->ctx);
-                    } else if (n == 0) {
-                        /* EOF */
-                        if (!c->request_done) {
-                            c->request_done = 1;
-                            stream_c_close(c->ctx, c->req_data);
-                            run_jobs(c->ctx);
-                        }
-                    }
-                    /* n < 0 with EAGAIN is normal for non-blocking */
-                }
-
-                pump_connection(c);
-                if (c->response_done) {
-                    flush_write_buf(c);
-                    conn_free(c);
-                }
-            }
-        }
-    }
+    event_loop(&running);
 
     free(handler_source);
     close(listen_fd);
-    close(epoll_fd);
+    event_cleanup();
     return 0;
 }
