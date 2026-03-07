@@ -38,10 +38,8 @@ typedef struct Connection {
     int request_done;
     int response_started;
     int response_done;
-    struct Connection *next;
 } Connection;
 
-static Connection *conn_list = NULL;
 static int epoll_fd;
 static char *handler_source = NULL;
 
@@ -59,19 +57,6 @@ static void conn_free(Connection *c)
     JS_FreeRuntime(c->rt);
     free(c->write_buf);
     free(c);
-}
-
-static void conn_remove(Connection *c)
-{
-    Connection **pp = &conn_list;
-    while (*pp) {
-        if (*pp == c) {
-            *pp = c->next;
-            conn_free(c);
-            return;
-        }
-        pp = &(*pp)->next;
-    }
 }
 
 static void set_nonblocking(int fd)
@@ -449,8 +434,6 @@ int main(int argc, char **argv)
                     set_nonblocking(fd);
 
                     Connection *c = create_connection(fd);
-                    c->next = conn_list;
-                    conn_list = c;
 
                     struct epoll_event cev;
                     cev.events = EPOLLIN;
@@ -479,19 +462,13 @@ int main(int argc, char **argv)
                     }
                     /* n < 0 with EAGAIN is normal for non-blocking */
                 }
-            }
-        }
 
-        /* Pump all connections */
-        Connection *c = conn_list;
-        while (c) {
-            Connection *next = c->next;
-            pump_connection(c);
-            if (c->response_done) {
-                flush_write_buf(c);
-                conn_remove(c);
+                pump_connection(c);
+                if (c->response_done) {
+                    flush_write_buf(c);
+                    conn_free(c);
+                }
             }
-            c = next;
         }
     }
 
